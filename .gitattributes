@@ -1,0 +1,8 @@
+# Preserve the bytes of the original Windows release on checkout.
+outputs/** -text
+*.hex binary
+*.exe binary
+*.dll binary
+*.png binary
+*.md text eol=lf
+outputs/**/*.md -text

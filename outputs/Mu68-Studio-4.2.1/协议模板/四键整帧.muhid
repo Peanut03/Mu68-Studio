@@ -1,0 +1,22 @@
+Mu68-HID-1
+# 仅用于试算，虚构设备标识
+vid=0x1234
+pid=0x4321
+interface=2
+page=0xFF01
+usage=0x0001
+length=9
+report=1
+width=2
+bigEndian=0
+min=0
+max=1000
+w=1
+a=3
+s=5
+d=7
+timeoutMs=60
+keyOffset=64
+valueOffset=0
+riseMs=0
+fallMs=0

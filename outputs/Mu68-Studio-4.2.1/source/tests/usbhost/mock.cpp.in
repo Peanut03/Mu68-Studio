@@ -1,0 +1,159 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cassert>
+#include <vector>
+#define HEX 16
+#define print(...)
+#define println(...)
+#define TOPUSAGE_SYS_CONTROL 0x10080
+#define TOPUSAGE_CONSUMER_CONTROL 0x0c0001
+#define TOPUSAGE_KEYBOARD 0x10006
+#define M(x) (x)
+#define KEY_NUM_LOCK 83
+#define KEY_CAPS_LOCK 57
+#define KEY_SCROLL_LOCK 71
+enum hidclaim_t {CLAIM_NO,CLAIM_REPORT,CLAIM_INTERFACE};
+struct Device_t {uint16_t idVendor=0x0416,idProduct=0x7372;};
+struct Pipe_t {};
+struct setup_t {};
+struct BluetoothController {};
+struct KBDLeds_t {unsigned numLock,capsLock,scrollLock;};
+struct USBHIDParser;
+struct Transfer_t {
+    uint8_t *buffer;
+    unsigned length;
+    USBHIDParser *driver;
+    struct {unsigned token;} qtd;
+};
+void keyPressed(){}
+void keyReleased(){}
+int map(int v,int,int,int,int){return v;}
+struct KeyboardController {
+    enum {MAX_KEYS_DOWN=4};
+    Device_t *mydevice=nullptr;
+    void numLock(bool){} void scrollLock(bool){} void capsLock(bool){}
+    uint16_t convert_to_unicode(uint32_t,uint32_t key){return key;}
+    void key_press(uint32_t,uint32_t);
+    void key_release(uint32_t,uint32_t);
+    void process_boot_keyboard_format(const uint8_t*,bool);
+    hidclaim_t claim_collection(USBHIDParser*,Device_t*,uint32_t);
+    void disconnect_collection(Device_t*);
+    bool hid_process_in_data(const Transfer_t*);
+    void hid_input_begin(uint32_t,uint32_t,int,int);
+    void hid_input_data(uint32_t,int32_t);
+    bool process_hid_keyboard_data(uint32_t,int32_t);
+    void hid_input_end();
+    // KEYBOARD_FIELDS
+};
+using USBHIDInput=KeyboardController;
+struct USBHIDParser {
+    enum {TOPUSAGE_LIST_LEN=6,USAGE_LIST_LEN=24};
+    USBHIDInput *topusage_drivers[TOPUSAGE_LIST_LEN]={};
+    uint8_t _bigBuffer[928]={};
+    uint16_t descsize=0;
+    bool use_report_id=false;
+    Device_t device{};
+    KeyboardController kb{};
+    Pipe_t *in_pipe=nullptr;
+    unsigned in_size=64;
+    unsigned interfaceNumber(){return 1;}
+    unsigned interfaceSubClass(){return 1;}
+    unsigned interfaceProtocol(){return 1;}
+    unsigned inSize(){return in_size;}
+    bool sendControlPacket(unsigned,unsigned,unsigned,unsigned,unsigned,void*){return true;}
+    bool queue_Data_Transfer(Pipe_t*,void*,unsigned,USBHIDParser*){return true;}
+    USBHIDInput *find_driver(uint32_t usage){
+        return kb.claim_collection(this,&device,usage)==CLAIM_NO?nullptr:&kb;
+    }
+    void parse();
+    void parse(uint16_t,const uint8_t*,uint32_t);
+    void in_data(const Transfer_t*);
+};
+// HOST_METHODS
+
+// Synthesize three HID report layouts for a 64-byte EP, plus an 8-byte
+// boot control. These are test fixtures, not captures of a physical Mu68.
+enum Layout {ARRAY,ARRAY_ID,NKRO,BOOT};
+static const char *layouts[]={"array64","array64-id","bitmap64","boot8"};
+static const char *cases[]={"W-up-first","Shift-up-first","both-up","long-hold","detach-reconnect"};
+struct State {
+    bool w=false,shift=false;
+    unsigned wDown=0,wUp=0,shiftDown=0,shiftUp=0,unexpected=0;
+};
+static State state;
+static void rawDown(uint8_t key){
+    if(key==104){state.shift=true;state.shiftDown++;}
+    else if(key==26){state.w=true;state.wDown++;}
+    else state.unexpected++;
+}
+static void rawUp(uint8_t key){
+    if(key==104){state.shift=false;state.shiftUp++;}
+    else if(key==26){state.w=false;state.wUp++;}
+    else state.unexpected++;
+}
+static int exercise(Layout layout,int scenario){
+    USBHIDParser p{};
+    p.kb.rawKeyPressedFunction=rawDown;
+    p.kb.rawKeyReleasedFunction=rawUp;
+    p.in_size=layout==BOOT?8:64;
+    std::vector<uint8_t> desc{0x05,1,0x09,6,0xa1,1};
+    if(layout==ARRAY_ID)desc.insert(desc.end(),{0x85,3});
+    desc.insert(desc.end(),{0x05,7,0x19,0xe0,0x29,0xe7,0x15,0,0x25,1,
+        0x75,1,0x95,8,0x81,2,0x75,8,0x95,1,0x81,1});
+    if(layout==NKRO)desc.insert(desc.end(),{0x19,4,0x29,0x73,0x75,1,0x95,112,0x81,2});
+    else desc.insert(desc.end(),{0x19,0,0x29,0x65,0x25,0x65,0x75,8,0x95,6,0x81,0});
+    desc.push_back(0xc0);p.descsize=desc.size();memcpy(p._bigBuffer,desc.data(),p.descsize);
+    p.parse();assert(p.topusage_drivers[0]==&p.kb);
+    state={};
+    bool mismatch=false;
+    auto send=[&](bool shift,bool w){
+        uint8_t data[64]={};
+        unsigned offset=layout==ARRAY_ID?1:0;
+        if(offset)data[0]=3;
+        uint8_t *payload=data+offset;
+        payload[0]=shift?2:0;
+        if(w){
+            if(layout==NKRO)payload[2+(26-4)/8]=1u<<((26-4)%8);
+            else payload[2]=26;
+        }
+        unsigned received=offset+(layout==NKRO?16:8);
+        Transfer_t t{data,p.in_size,&p,{(p.in_size-received)<<16}};
+        p.in_data(&t);
+        if(state.shift!=shift||state.w!=w)mismatch=true;
+    };
+    send(false,false);send(true,false);send(true,true);
+    if(scenario==0)send(true,false);
+    if(scenario==1)send(false,true);
+    if(scenario==3){
+        for(int i=0;i<10000;i++)send(true,true);
+        send(true,false);
+    }
+    if(scenario==4){
+        p.kb.disconnect_collection(&p.device);
+        // Firmware clears the port's pending keys upon a physical disconnect.
+        state={};
+        p.parse();send(true,true);
+    }
+    send(false,false);
+    bool failed=mismatch||state.unexpected||state.wDown!=1||state.wUp!=1||
+                state.shiftDown!=1||state.shiftUp!=1;
+    printf("%-11s %-18s %s  shift=%d W=%d rawShift=%u/%u rawW=%u/%u\n",
+           layouts[layout],cases[scenario],failed?"FAIL":"PASS",int(state.shift),int(state.w),
+           state.shiftDown,state.shiftUp,state.wDown,state.wUp);
+    return failed?(state.shift?2:1):0;
+}
+int main(int argc,char **argv){
+    assert(argc==2);
+    const bool original=strcmp(argv[1],"original")==0;
+    int failures=0,stuck=0,unexpected=0;
+    for(Layout l:{ARRAY,ARRAY_ID,NKRO,BOOT})for(int s=0;s<5;s++){
+        int result=exercise(l,s);
+        failures+=result!=0;
+        stuck+=result==2;
+        int expected=original?(s==4?1:((l==ARRAY||l==ARRAY_ID)?2:0)):0;
+        if(result!=expected)++unexpected;
+    }
+    printf("%s: 20 cases, failures=%d stuckShift=%d unexpected=%d\n",argv[1],failures,stuck,unexpected);
+    return unexpected?1:0;
+}

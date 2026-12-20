@@ -1,0 +1,136 @@
+// Real parser fields and selected methods inserted by reuse.py.
+// Simulated pipes only. No operating system or hardware USB calls.
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#define print(...)
+#define println(...)
+#define print_hexbytes(...)
+struct Device_t {uint16_t idVendor=0x0416,idProduct=0x7372;};
+struct setup_t {uint32_t word1;};
+struct Transfer_t {void* buffer;unsigned length;setup_t setup;};
+struct Pipe_t {void (*callback_function)(const Transfer_t*);};
+struct strbuf_t {};
+struct USBDriverTimer {};
+struct USBHIDInput {
+    unsigned releases=0,completed=0;
+    void disconnect_collection(Device_t* d){assert(d);++releases;}
+    bool hid_process_control(const Transfer_t*){return false;}
+    void hid_process_out_data(const Transfer_t*){++completed;}
+};
+struct USBHIDParser {
+    enum {TOPUSAGE_LIST_LEN=6};
+    // PARSER_FIELDS
+    Device_t dev{};
+    Device_t *device=&dev;
+    Pipe_t input{},output{};
+    USBHIDInput listener{};
+    bool enqueue=true;
+    unsigned queuedIn=0,queuedOut=0;
+    uint8_t *lastTx=nullptr;
+    bool claim(Device_t*,int,const uint8_t*,uint32_t);
+    void control(const Transfer_t*);
+    void disconnect();
+    void setRXBuffers(uint8_t*,uint8_t*,uint8_t,uint8_t* =nullptr,uint8_t* =nullptr);
+    void setTXBuffers(uint8_t*,uint8_t*,uint8_t,uint8_t* =nullptr,uint8_t* =nullptr);
+    bool sendPacket(const uint8_t*,int=-1);
+    void out_data(const Transfer_t*);
+    static void in_callback(const Transfer_t*){}
+    static void out_callback(const Transfer_t*){}
+    Pipe_t* new_Pipe(Device_t*,unsigned,unsigned,unsigned in,unsigned,unsigned){
+        return in?&input:&output;
+    }
+    void mk_setup(setup_t& s,unsigned type,unsigned req,unsigned val,unsigned,unsigned){
+        s.word1=type|(req<<8)|(val<<16);
+    }
+    bool queue_Control_Transfer(Device_t*,setup_t*,void*,USBHIDParser*){return true;}
+    bool queue_Data_Transfer(Pipe_t* pipe,void* buf,unsigned n,USBHIDParser*){
+        if(pipe==&input){assert(n==in_size && buf);++queuedIn;return true;}
+        assert(pipe==&output && buf && n==out_size);
+        if(!enqueue)return false;
+        ++queuedOut;lastTx=static_cast<uint8_t*>(buf);return true;
+    }
+    void parse(){
+        topusage_drivers[0]=&listener;
+        hid_driver_claimed_control_=true;
+        use_report_id=true;
+    }
+    void attach(bool tx,bool external=true,unsigned size=64){
+        uint8_t d[]={9,4,2,0,uint8_t(tx?2:1),3,0,0,0,9,33,17,1,0,1,34,36,0,
+            7,5,0x81,3,uint8_t(size),0,1,7,5,2,3,uint8_t(size),0,1};
+        assert(claim(device,1,d,tx?32:25));
+        if(external){
+            setRXBuffers(rx[0],rx[1],64);
+            if(tx)setTXBuffers(txbuf[0],txbuf[1],64);
+        }
+        auto before=queuedIn;
+        Transfer_t desc{_bigBuffer,descsize,setup};
+        control(&desc);
+        assert(queuedIn==before+2);
+    }
+    void finish(unsigned slot){
+        Transfer_t t{_tx[slot],out_size,{}};
+        out_data(&t);
+    }
+    uint8_t rx[2][64],txbuf[4][64];
+};
+// PARSER_METHODS
+
+int main(int argc,char** argv){
+    assert(argc==2);
+    const bool patched=!strcmp(argv[1],"patched");
+    uint8_t data[64]={1,33};
+    USBHIDParser p{};
+    p.attach(true);
+    // Successful transfer 0 must remain in flight when transfer 1 fails.
+    assert(p.sendPacket(data) && p._tx_state==1 && p.lastTx==p.txbuf[0]);
+    p.enqueue=false;
+    assert(!p.sendPacket(data));
+    const bool rollback=p._tx_state==1;
+    p.enqueue=true;
+    if(patched)assert(p.sendPacket(data) && p.lastTx==p.txbuf[1]);
+    assert(p._tx_state==3 && !p.sendPacket(data));
+    p.disconnect();
+    assert(p.listener.releases==1 && !p.topusage_drivers[0]);
+    const bool clean=!p._tx_state&&!p._tx[0]&&!p._rx1&&!p.in_pipe&&!p.out_pipe&&
+        !p.in_size&&!p.out_size&&!p.descsize&&!p.hid_driver_claimed_control_&&!p.use_report_id;
+    p.attach(true);
+    const bool reuse=p.sendPacket(data);
+    USBHIDParser q{};
+    q.out_size=64;  // Isolate the single-IN claim from disconnect cleanup.
+    q.attach(false);
+    const bool onlyIn=!q.out_size && !q.out_pipe && !q.sendPacket(data);
+    printf("%s: rollback=%d clear-on-unplug=%d reuse=%d single-IN=%d\n",
+           argv[1],int(rollback),int(clean),int(reuse),int(onlyIn));
+    assert(rollback==patched && clean==patched && reuse==patched && onlyIn==patched);
+    if(!patched)return 0;
+    // Four buffers, repeated failure of the same slot, out-of-order completion.
+    p.finish(0);
+    p.setTXBuffers(p.txbuf[0],p.txbuf[1],64,p.txbuf[2],p.txbuf[3]);
+    for(int i=0;i<4;i++)assert(p.sendPacket(data)&&p.lastTx==p.txbuf[i]);
+    p.finish(2);p.enqueue=false;
+    for(int i=0;i<20;i++)assert(!p.sendPacket(data) && p._tx_state==11);
+    p.enqueue=true;assert(p.sendPacket(data)&&p.lastTx==p.txbuf[2]);
+    p.finish(3);p.finish(1);p.finish(0);p.finish(2);
+    assert(!p._tx_state && p.listener.completed==6);
+    p.disconnect();
+    // Alternate parser-owned and Studio-owned buffers, endpoint sizes and kinds.
+    for(unsigned i=0;i<100;i++){
+        unsigned n=i%2?8:64;
+        bool external=i%4<2;
+        p.attach(true,external,n);
+        assert(p.in_size==n && p.out_size==n);
+        assert(p.sendPacket(data)&&p.sendPacket(data)&&!p.sendPacket(data));
+        assert(!memcmp(data,p.lastTx,n));
+        if(external)assert(p._rx1==p.rx[0] && p._tx[0]==p.txbuf[0]);
+        else assert(p._bigBufferEnd==p._bigBuffer+sizeof(p._bigBuffer)-4*n);
+        p.disconnect();
+        assert(p._bigBufferEnd==p._bigBuffer+sizeof(p._bigBuffer));
+        p.attach(false);
+        assert(p.in_size==64 && !p.out_size && !p.sendPacket(data));
+        p.disconnect();
+    }
+    assert(p.listener.releases==202);
+    puts("PASS 100 reconnect cycles, RX/TX allocation, busy slots, failed enqueues, callbacks");
+}
